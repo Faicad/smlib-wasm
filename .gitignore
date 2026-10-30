@@ -1,0 +1,7 @@
+# Build outputs. The brotli'd wasm IS checked in (it is a shipped artifact),
+# but object files and the uncompressed wasm are not.
+build/
+node_modules/
+dist/
+*.o
+.probe/out/

@@ -1,0 +1,36 @@
+{
+  "name": "@faicad/smlib-wasm",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Managed-boundary wasm facade over SMLib/SM_API: opaque arena ids instead of raw C++ pointers",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "wasm"
+  ],
+  "scripts": {
+    "build:obj": "node scripts/compile-smlib.mjs",
+    "build:wasm": "node scripts/link.mjs",
+    "build": "node scripts/compile-smlib.mjs && node scripts/link.mjs",
+    "build:raw": "node scripts/compile-smlib.mjs && node scripts/build-raw.mjs",
+    "build:raw:ios": "node scripts/compile-smlib.mjs --eh-model js && node scripts/build-raw.mjs --eh-model js",
+    "test": "node test/p0-smoke.mjs && node test/p1-ownership.mjs",
+    "gate:imports": "node scripts/dump-imports.mjs build/out/smlib_wasm.wasm"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "Apache-2.0",
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "typescript": "^7.0.2"
+  }
+}
