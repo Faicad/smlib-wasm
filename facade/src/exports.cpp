@@ -539,6 +539,15 @@ int32_t smw_release_all(void) {
   SMW_END
 }
 
+// Test-only tombstone channel: release keeps a graveyard slot so subsequent
+// use reports ErrUseAfterRelease(7) instead of collapsing into ErrBadId(2).
+// This must not be enabled by production runs; it trades arena sweep space for
+// UAF diagnosis (plan P4).
+int32_t smw_debug_set_graveyard(uint32_t on) {
+  K().setGraveyard(on != 0);
+  return static_cast<int32_t>(Status::Ok);
+}
+
 // Generational release (mirrors occt-wasm checkpoint/releaseSince).
 int32_t smw_checkpoint(uint32_t* outMark) {
   SMW_BEGIN
@@ -554,7 +563,36 @@ int32_t smw_release_since(uint32_t mark, uint32_t* outReleased) {
   SMW_END
 }
 
+// Release every live owned slot whose id is not in `keepIds` (u32 array).
+// Borrowed sub-shape registrations are governed by their owners: a kept
+// owner's sub-shapes stay valid (id stability for face hashes), a released
+// owner's sub-shapes die with it. keepIds == nullptr with nKeep == 0
+// releases everything owned. Returns the released count via outReleased.
+int32_t smw_release_except(const uint32_t* keepIds, uint32_t nKeep,
+                           uint32_t* outReleased) {
+  SMW_BEGIN
+  if (keepIds == nullptr && nKeep != 0) {
+    return fail(Status::ErrBadArg,
+                "smw_release_except: keepIds is null but nKeep != 0");
+  }
+  const uint32_t n = K().releaseExcept(keepIds, nKeep);
+  if (outReleased != nullptr) *outReleased = n;
+  SMW_END
+}
+
 // --- observability ----------------------------------------------------------
+
+// 0 when the id is unknown, dead, or a swept registration; otherwise the
+// Kind value (1=Solid 2=Face 3=Edge 4=Mesh 5=Curve 6=Surface). Hosts use
+// this to tell an owned result they must release from a borrowed sub-shape
+// registration they must not.
+int32_t smw_kind_of(uint32_t id) {
+  SMW_BEGIN
+  const Slot* s = K().find(id);
+  if (s == nullptr || !s->alive) return 0;
+  return static_cast<int32_t>(s->kind);
+  SMW_END
+}
 
 // kind: 1=Solid 2=Face 3=Edge 4=Mesh 5=Curve 6=Surface
 int32_t smw_live_count(uint32_t kind) {

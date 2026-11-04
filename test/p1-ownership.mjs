@@ -163,7 +163,83 @@ st = x.smw_face_bbox(f2, 1, fb)
 check('face after owner release -> ErrStaleSubshape(4)', st === 4,
   `${Status[st]} msg="${message()}"`)
 
+// --- smw_kind_of: the C++-side type truth, queryable without dereferencing ---
+const kSolid = makeBox(0, 0, 0, 10, 10, 10)
+check('kind_of(solid id) == 1', x.smw_kind_of(kSolid) === 1,
+  `got ${x.smw_kind_of(kSolid)}`)
+st = x.smw_get_faces(kSolid, facesBuf, 64, cntBuf)
+const kFace = u32()[facesBuf / 4]
+check('kind_of(face id) == 2', x.smw_kind_of(kFace) === 2,
+  `got ${x.smw_kind_of(kFace)}`)
+st = x.smw_get_edges(kSolid, facesBuf, 64, cntBuf)
+const kEdge = u32()[facesBuf / 4]
+check('kind_of(edge id) == 3', x.smw_kind_of(kEdge) === 3,
+  `got ${x.smw_kind_of(kEdge)}`)
+const meshOut = allocU32(1)
+st = x.smw_tessellate(kSolid, 0, meshOut)
+const kMesh = u32()[meshOut / 4]
+check('kind_of(mesh id) == 4', st === 0 && x.smw_kind_of(kMesh) === 4,
+  `${Status[st]} got ${x.smw_kind_of(kMesh)}`)
+const curveOut = allocU32(1)
+st = x.smw_make_circle(0, 0, 0, 5, curveOut)
+const kCurve = u32()[curveOut / 4]
+check('kind_of(curve id) == 5', st === 0 && x.smw_kind_of(kCurve) === 5,
+  `${Status[st]} got ${x.smw_kind_of(kCurve)}`)
+const surfPts = allocF64(16 * 3)
+{
+  const pts = []
+  for (let i = 0; i < 4; i++) {
+    for (let j = 0; j < 4; j++) pts.push(i * 3, j * 3, i * 0.1 + j * 0.2)
+  }
+  f64().set(pts, surfPts / 8)
+}
+const surfOut = allocU32(1)
+st = x.smw_surface_from_points(surfPts, 16, 4, 4, surfOut)
+const kSurf = u32()[surfOut / 4]
+check('kind_of(surface id) == 6', st === 0 && x.smw_kind_of(kSurf) === 6,
+  `${Status[st]} got ${x.smw_kind_of(kSurf)}`)
+check('kind_of(unknown id) == 0', x.smw_kind_of(999999) === 0)
+check('kind_of(stale face id) == 0', x.smw_kind_of(faceIds[0]) === 0,
+  `got ${x.smw_kind_of(faceIds[0])}`)
+x.smw_release(kCurve)
+check('kind_of(released id) == 0', x.smw_kind_of(kCurve) === 0,
+  `got ${x.smw_kind_of(kCurve)}`)
+
+// --- smw_release_except: scoped release with a keep set ------------------------
+// Live owned slots here: a, b, fuse/cut/common results, kSolid, kMesh, kSurf.
+// Keep kSolid; the other seven owned slots must go, borrowed ones follow
+// their owners.
+const keepBuf = allocU32(1)
+const relCntBuf = allocU32(1)
+u32()[keepBuf / 4] = kSolid
+st = x.smw_release_except(keepBuf, 1, relCntBuf)
+check('release_except returns Ok', st === 0, `${Status[st]} ${message()}`)
+check('release_except reports 7 released owned slots',
+  u32()[relCntBuf / 4] === 7, `count=${u32()[relCntBuf / 4]}`)
+check('kept solid still queryable', Math.abs(volume(kSolid) - 1000) < 1e-6,
+  `volume=${volume(kSolid)}`)
+check('live solids == 1 after release_except', x.smw_live_count(Kind.Solid) === 1,
+  `live=${x.smw_live_count(Kind.Solid)}`)
+st = x.smw_brep_volume(a, allocF64(1))
+check('unkept solid -> ErrBadId', st === 2, `${Status[st]} ${message()}`)
+st = x.smw_face_bbox(kFace, 1, fb)
+check('kept owner face stays valid (id stability)', st === 0,
+  `${Status[st]} ${message()}`)
+st = x.smw_release_except(0, 0, relCntBuf)
+check('release_except with empty keep releases the last owned slot',
+  st === 0 && u32()[relCntBuf / 4] === 1,
+  `${Status[st]} count=${u32()[relCntBuf / 4]}`)
+const ks = allocU32(4)
+x.smw_stats(ks)
+check('arena live total == 0 after empty-keep sweep',
+  Array.from(u32().subarray(ks / 4, ks / 4 + 4)).every((v) => v === 0),
+  `[${Array.from(u32().subarray(ks / 4, ks / 4 + 4))}]`)
+st = x.smw_release_except(0, 3, relCntBuf)
+check('release_except null keep + nKeep>0 -> ErrBadArg', st === 10,
+  `${Status[st]} ${message()}`)
+
 // --- leak accounting over repeated cycles -----------------------------------
+x.smw_debug_set_graveyard(1)
 const before = x.smw_live_count(Kind.Solid)
 const CYCLES = 200
 for (let i = 0; i < CYCLES; i++) {
@@ -179,6 +255,20 @@ const after = x.smw_live_count(Kind.Solid)
 check(`live solids unchanged after ${CYCLES} boolean cycles`,
   after === before, `before=${before} after=${after}`)
 
+// --- released id tombstone: UAF must be status 7, not a null dereference ---
+const uafId = makeBox(0, 0, 0, 2, 2, 2)
+st = x.smw_release(uafId)
+check('release tombstoned solid returns Ok', st === 0, `${Status[st]} ${message()}`)
+const uafVol = allocF64(1)
+st = x.smw_brep_volume(uafId, uafVol)
+check('volume after release -> ErrUseAfterRelease(7)', st === 7,
+  `${Status[st]} msg="${message()}"`)
+check('kind_of(released solid) == 0', x.smw_kind_of(uafId) === 0,
+  `got ${x.smw_kind_of(uafId)}`)
+st = x.smw_release(uafId)
+check('second release -> ErrBadId(2)', st === 2, `${Status[st]} ${message()}`)
+x.free(uafVol)
+
 x.smw_release_all()
 const stats = allocU32(4)
 x.smw_stats(stats)
@@ -188,6 +278,13 @@ check('release_all empties the arena', s[3] === 0, `[${s}]`)
 x.free(facesBuf)
 x.free(cntBuf)
 x.free(fb)
+x.free(meshOut)
+x.free(curveOut)
+x.free(surfPts)
+x.free(surfOut)
+x.free(keepBuf)
+x.free(relCntBuf)
+x.free(ks)
 
 const failed = checks.filter((c) => !c.ok)
 console.log('')

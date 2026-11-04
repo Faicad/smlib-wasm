@@ -22,7 +22,7 @@
 //        * js — `-sDISABLE_EXCEPTION_CATCHING=0`. Required for WeChat iOS:
 //          WXWebAssembly rejects modules carrying a wasm `tag` section with
 //          `CompileError: invalid wasm file`, and that only reproduces on a real
-//          iOS device. See scripts/build-raw.mjs.
+//          iOS device. See scripts/link.mjs JS-EH build.
 //
 // Windows PowerShell 5.1 has no `ForEach-Object -Parallel`, so parallelism is
 // done here with plain node child processes. No npm dependencies.

@@ -1,9 +1,11 @@
-// The raw C-ABI surface. Nothing here should be used by application code;
+﻿// The raw C-ABI surface. Nothing here should be used by application code;
 // ts/src/index.ts wraps it in branded handles and scopes.
 //
 // Every constant here mirrors facade/include/smlib_kernel.h. test/abi-parity.mjs
 // asserts that they stay in sync, because a silent drift turns every error path
 // into the wrong error path.
+
+import { jsEhImportNames } from './js-eh-import-names.js'
 
 export const SmwStatus = {
   Ok: 0,
@@ -45,11 +47,26 @@ export const SmwMergeOp = {
 } as const
 
 /**
- * Complete raw export surface of the linked module (89 exports; 83 `smw_*`).
+ * Complete raw export surface of the linked module (91 exports; 85 `smw_*`).
  * Pointer arguments are byte offsets into `memory`; wasm-side null is 0.
  */
-export interface SmwRawExports extends WebAssembly.Exports {
+export interface SmwRawExports {
+  [key: string]: WebAssembly.ExportValue | undefined
   memory: WebAssembly.Memory
+  __indirect_function_table?: WebAssembly.Table
+  setThrew?: (threw: number, value: number) => void
+  _emscripten_stack_restore?: (sp: number) => void
+  _emscripten_tempret_set?: (value: number) => void
+  emscripten_stack_get_current?: () => number
+  __cxa_increment_exception_refcount?: (ptr: number) => void
+  __cxa_decrement_exception_refcount?: (ptr: number) => void
+  __cxa_free_exception?: (ptr: number) => void
+  __cxa_get_exception_ptr?: (ptr: number) => number
+  __cxa_can_catch?: (
+    caughtType: number,
+    thrownType: number,
+    adjustedPtrAddr: number,
+  ) => boolean
   malloc(bytes: number): number
   free(ptr: number): void
   smw_init(): number
@@ -105,7 +122,7 @@ export interface SmwRawExports extends WebAssembly.Exports {
   // --- surfaces / face construction ----------------------------------------
   /** pts3: 3*rows*cols f64, row-major. */
   smw_surface_from_points(pts3: number, n: number, rows: number, cols: number, outId: number): number
-  /** Consumes owned curve ids on success (they become result-owned edges). */
+  /** Consumes owned curve ids on success; borrowed (brep-owned) curve ids transfer to the result (their slots stay live). */
   smw_planar_faces(curveIds: number, n: number, outId: number): number
   // --- sweeps / loft --------------------------------------------------------
   /** dist < 0 folds the sign into (dx,dy,dz). cap: 1 solid, 0 open. */
@@ -119,6 +136,10 @@ export interface SmwRawExports extends WebAssembly.Exports {
   smw_loft(counts: number, nProfiles: number,
     curveIds: number, nCurves: number,
     degree: number, cap: number, outId: number): number
+  /** Pure producer: profile/path curve slots stay live. moveProfile: 1 = bbox centre to path start, 0 = first curve point. capEnds: 0|1|2|3. */
+  smw_sweep_planar_path(profileIds: number, nProfile: number,
+    pathIds: number, nPath: number,
+    moveProfile: number, capEnds: number, outId: number): number
   // --- topology ------------------------------------------------------------
   smw_get_faces(solidId: number, outIds: number, capacity: number, outCount: number): number
   smw_get_edges(solidId: number, outIds: number, capacity: number, outCount: number): number
@@ -187,6 +208,10 @@ export interface SmwRawExports extends WebAssembly.Exports {
   smw_release_all(): number
   smw_checkpoint(outMark: number): number
   smw_release_since(mark: number, outReleased: number): number
+  /** 0 when unknown/dead/swept; else the SmwKind value. */
+  smw_kind_of(id: number): number
+  /** Release live owned slots not in keepIds (u32 array); returns count. */
+  smw_release_except(keepIds: number, nKeep: number, outReleased: number): number
   smw_live_count(kind: number): number
   smw_stats(out4: number): number
   smw_last_status(): number
@@ -197,25 +222,300 @@ export interface SmwRawExports extends WebAssembly.Exports {
   smw_probe_eh(): number
 }
 
-// What the linked module still needs from its host. After the switch to native
-// wasm EH this is 6 WASI calls and 2 emscripten runtime hooks, all libc
-// leftovers that only fire on IO, abort, or memory growth. The shipped module
-// previously imported 255 things, 237 of which were `env.invoke_*` exception
-// shims whose behaviour on device was never verified.
+// Two linked EH shapes share the same C-ABI:
+//   - native wasm EH: only WASI leftovers and two emscripten hooks.
+//   - JS EH (WeChat/iOS): no wasm `tag` section, but emscripten emits indirect-call
+//     `env.invoke_*` wrappers plus a small C++ ABI surface. Native modules ignore
+//     extra supplied imports, so one superset object can instantiate either shape.
+//
+// The JS-EH runtime below is a faithful port of emscripten's own glue
+// (emscripten/src/lib/libexceptions.js for this exact emcc version, plus the
+// generated invoke wrappers). It is protocol-critical, not an approximation:
+//
+//   __cxa_throw        initializes the 24-byte __cxa_exception header
+//                      (adjustedPtr, type, destructor) ahead of the thrown
+//                      object, bumps the refcount, and throws the raw pointer
+//                      as a JS number.
+//   invoke_*           the ONLY catch point. On a thrown number it restores the
+//                      saved emscripten stack pointer, records "threw" via the
+//                      wasm export setThrew(1, 0), and returns 0 so the wasm
+//                      landing pad can dispatch. Non-numbers (real JS errors,
+//                      wasm traps) are rethrown untouched.
+//   __cxa_find_matching_catch_N   returns the thrown pointer and publishes the
+//                      matched clause type through setTempRet0 (wasm export
+//                      _emscripten_tempret_set); the landing pad reads it back
+//                      and compares against llvm_eh_typeid_for(clauseType)
+//                      (identity). Type matching goes through the wasm export
+//                      __cxa_can_catch (C++ RTTI) which also writes the
+//                      adjusted pointer for base-class catches.
+//
+// Cut any of these and every C++ exception escapes the module as a raw number
+// (test/js-eh-smoke.mjs pins the round-trip with smw_probe_eh).
+let runtimeExports: SmwRawExports | null = null
+let exceptionLast = 0
+const exceptionCaught: ExceptionInfo[] = []
+let uncaughtExceptionCount = 0
+
+// sizeof(__cxa_exception) for the wasm32 target: the header emscripten's
+// __cxa_allocate_exception (compiled into the wasm) prepends to each thrown
+// object. Field offsets (from libexceptions.js):
+//   +0 refcount, +4 type, +8 destructor, +12 caught(i8), +13 rethrown(i8),
+//   +16 adjustedPtr.
+const CXA_EXCEPTION_SIZE = 24
+
+export class ExceptionInfo {
+  readonly excPtr: number
+  readonly ptr: number
+
+  constructor(excPtr: number) {
+    this.excPtr = excPtr
+    this.ptr = excPtr - CXA_EXCEPTION_SIZE
+  }
+
+  set_type(type: number): void {
+    heapU32()[(this.ptr + 4) >>> 2] = type
+  }
+
+  get_type(): number {
+    return heapU32()[(this.ptr + 4) >>> 2]
+  }
+
+  set_destructor(destructor: number): void {
+    heapU32()[(this.ptr + 8) >>> 2] = destructor
+  }
+
+  set_caught(caught: boolean): void {
+    heapU8()[this.ptr + 12] = caught ? 1 : 0
+  }
+
+  get_caught(): boolean {
+    return heapU8()[this.ptr + 12] !== 0
+  }
+
+  set_rethrown(rethrown: boolean): void {
+    heapU8()[this.ptr + 13] = rethrown ? 1 : 0
+  }
+
+  get_rethrown(): boolean {
+    return heapU8()[this.ptr + 13] !== 0
+  }
+
+  init(type: number, destructor: number): void {
+    this.set_adjusted_ptr(0)
+    this.set_type(type)
+    this.set_destructor(destructor)
+  }
+
+  set_adjusted_ptr(adjustedPtr: number): void {
+    heapU32()[(this.ptr + 16) >>> 2] = adjustedPtr
+  }
+
+  get_adjusted_ptr(): number {
+    return heapU32()[(this.ptr + 16) >>> 2]
+  }
+}
+
+// Heap views are re-derived whenever memory.grow detaches the buffer; identity
+// check against the live buffer keeps them current without host cooperation.
+let heapBuffer: ArrayBufferLike | null = null
+let cachedU8: Uint8Array | null = null
+let cachedU32: Uint32Array | null = null
+
+function heapU8(): Uint8Array {
+  const mem = runtimeExports?.memory
+  if (!mem) throw new Error('smlib runtime: memory not bound (bindSmlibRuntime missing)')
+  if (cachedU8 === null || heapBuffer !== mem.buffer) {
+    heapBuffer = mem.buffer
+    cachedU8 = new Uint8Array(heapBuffer)
+    cachedU32 = new Uint32Array(heapBuffer)
+  }
+  return cachedU8
+}
+
+function heapU32(): Uint32Array {
+  const mem = runtimeExports?.memory
+  if (!mem) throw new Error('smlib runtime: memory not bound (bindSmlibRuntime missing)')
+  if (cachedU32 === null || heapBuffer !== mem.buffer) {
+    heapBuffer = mem.buffer
+    cachedU8 = new Uint8Array(heapBuffer)
+    cachedU32 = new Uint32Array(heapBuffer)
+  }
+  return cachedU32
+}
+
+export function bindSmlibRuntime(exports: SmwRawExports): void {
+  runtimeExports = exports
+  exceptionLast = 0
+  exceptionCaught.length = 0
+  uncaughtExceptionCount = 0
+  heapBuffer = null
+  cachedU8 = null
+  cachedU32 = null
+}
+
+function setTempRet0(value: number): void {
+  runtimeExports?._emscripten_tempret_set?.(value)
+}
+
+function findMatchingCatch(args: number[]): number {
+  const thrown = exceptionLast
+  if (!thrown) {
+    setTempRet0(0)
+    return 0
+  }
+  const info = new ExceptionInfo(thrown)
+  info.set_adjusted_ptr(thrown)
+  const thrownType = info.get_type()
+  if (!thrownType) {
+    setTempRet0(0)
+    return thrown
+  }
+  for (const caughtType of args) {
+    if (caughtType === 0 || caughtType === thrownType) break
+    const canCatch = runtimeExports?.__cxa_can_catch
+    if (canCatch?.(caughtType, thrownType, info.ptr + 16)) {
+      setTempRet0(caughtType)
+      return thrown
+    }
+  }
+  setTempRet0(thrownType)
+  return thrown
+}
+
+function makeInvoke(name: string): (...args: unknown[]) => unknown {
+  return (...args: unknown[]) => {
+    const rt = runtimeExports
+    const table = rt?.__indirect_function_table
+    const fn = table?.get?.(args[0] as number)
+    if (typeof fn !== 'function') {
+      throw new Error(`smlib invoke ${name}: missing table slot ${String(args[0])}`)
+    }
+    // Save the emscripten stack pointer BEFORE the call: when a C++ exception
+    // unwinds, the wasm frames never run epilogues, so __stack_pointer is left
+    // at the deepest frame until we restore it here.
+    const sp = rt?.emscripten_stack_get_current?.()
+    try {
+      return fn(...args.slice(1))
+    } catch (exception) {
+      if (typeof sp === 'number' && rt?._emscripten_stack_restore) {
+        rt._emscripten_stack_restore(sp)
+      }
+      // Only a raw thrown pointer (a JS number) is a C++ exception in flight.
+      // Anything else (Error, wasm trap, string) is a real host failure:
+      // swallow it here and the landing pad would dispatch a catch against a
+      // stale/absent exception, corrupting refcounts and memory.
+      if (exception !== (exception as number) + 0) throw exception
+      rt?.setThrew?.(1, 0)
+      return undefined
+    }
+  }
+}
+
+function cxaStub(name: string): (...args: unknown[]) => unknown {
+  switch (name) {
+    case '__cxa_throw':
+      return (ptr: unknown, type: unknown, destructor: unknown) => {
+        const p = ptr as number
+        const info = new ExceptionInfo(p)
+        info.init(type as number, destructor as number)
+        runtimeExports?.__cxa_increment_exception_refcount?.(p)
+        exceptionLast = p
+        uncaughtExceptionCount++
+        throw exceptionLast
+      }
+    case '__cxa_rethrow':
+      return () => {
+        const info = exceptionCaught.pop()
+        if (!info) {
+          throw new Error('smlib __cxa_rethrow: no exception to rethrow')
+        }
+        const ptr = info.excPtr
+        if (!info.get_rethrown()) {
+          exceptionCaught.push(info)
+          info.set_rethrown(true)
+          info.set_caught(false)
+          uncaughtExceptionCount++
+        }
+        runtimeExports?.__cxa_increment_exception_refcount?.(ptr)
+        exceptionLast = ptr
+        throw exceptionLast
+      }
+    case '__cxa_begin_catch':
+      return (ptr: unknown) => {
+        const p = ptr as number
+        const info = new ExceptionInfo(p)
+        if (!info.get_caught()) {
+          info.set_caught(true)
+          uncaughtExceptionCount = Math.max(0, uncaughtExceptionCount - 1)
+        }
+        info.set_rethrown(false)
+        exceptionCaught.push(info)
+        const getPtr = runtimeExports?.__cxa_get_exception_ptr
+        return typeof getPtr === 'function' ? getPtr(p) : p
+      }
+    case '__cxa_end_catch':
+      return () => {
+        runtimeExports?.setThrew?.(0, 0)
+        const info = exceptionCaught.pop()
+        if (info) runtimeExports?.__cxa_decrement_exception_refcount?.(info.excPtr)
+        exceptionLast = 0
+      }
+    case '__cxa_uncaught_exceptions':
+      return () => uncaughtExceptionCount
+    case '__cxa_find_matching_catch_2':
+      return () => findMatchingCatch([])
+    case '__cxa_find_matching_catch_3':
+      return (arg0: unknown) => findMatchingCatch([arg0 as number])
+    case '__cxa_find_matching_catch_5':
+      return (arg0: unknown, arg1: unknown, arg2: unknown) =>
+        findMatchingCatch([arg0 as number, arg1 as number, arg2 as number])
+    case 'llvm_eh_typeid_for':
+      return (type: unknown) => type
+    case '__resumeException':
+      return (ptr: unknown) => {
+        const p = ptr as number
+        if (!exceptionLast) exceptionLast = p
+        throw exceptionLast
+      }
+    default:
+      return () => 0
+  }
+}
+
+type ImportEnv = Record<string, WebAssembly.ImportValue>
+
 export function smwImports(): WebAssembly.Imports {
   const noop = () => 0
+  const env: ImportEnv = {
+    __syscall_dup3: noop,
+    emscripten_notify_memory_growth: () => {},
+  }
+  for (const name of jsEhImportNames) {
+    env[name] = name.startsWith('invoke_') ? makeInvoke(name) : cxaStub(name)
+  }
   return {
     wasi_snapshot_preview1: {
       clock_time_get: noop,
+      environ_get: noop,
+      environ_sizes_get: noop,
       fd_close: noop,
       fd_read: noop,
       fd_seek: noop,
       fd_write: noop,
       proc_exit: noop,
     },
-    env: {
-      __syscall_dup3: noop,
-      emscripten_notify_memory_growth: () => {},
-    },
+    env,
   }
+}
+
+export function createSmlibModuleImports(module: WebAssembly.Module): WebAssembly.Imports {
+  const base = smwImports()
+  const env: ImportEnv = { ...(base.env as ImportEnv) }
+  for (const item of WebAssembly.Module.imports(module)) {
+    if (item.module !== 'env' || typeof env[item.name] === 'function') continue
+    env[item.name] = item.name.startsWith('invoke_')
+      ? makeInvoke(item.name)
+      : cxaStub(item.name)
+  }
+  return { ...base, env }
 }

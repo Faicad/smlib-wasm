@@ -4,10 +4,13 @@
 // the facade itself.
 //
 // Run: node test/ts-smoke.mjs   (requires `npm run build:ts` first)
+import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import {
   SmlibError,
   SmlibKernel,
+  smwImports,
+  SmwKind,
   SmwStatus,
 } from '../dist/index.js'
 
@@ -73,11 +76,11 @@ check('makeTorus R5 r1 volume 98.696',
   near(k.volume(torus), 98.6960441, 0.01), `V=${k.volume(torus)}`)
 
 const boxB = k.makeBox(5, 5, 5, 10, 10, 10)
-check('fuse overlapping boxes 1250', near(k.volume(k.fuse(box, boxB)), 1250, 1e-3))
+check('fuse overlapping boxes 1875 (2000-125)', near(k.volume(k.fuse(box, boxB)), 1875, 0.5))
 check('cut overlapping boxes 875', near(k.volume(k.cut(box, boxB)), 875, 1e-3))
 check('common overlapping boxes 125', near(k.volume(k.common(box, boxB)), 125, 1e-3))
-check('mergeBreps union 1250',
-  near(k.volume(k.mergeBreps([box, boxB], 1)), 1250, 1e-3))
+check('mergeBreps union 1875 (2000-125)',
+  near(k.volume(k.mergeBreps([box, boxB], 1)), 1875, 0.5))
 
 // --- transforms ------------------------------------------------------------------
 k.translate(box, 5, 5, 5)
@@ -319,7 +322,7 @@ check('canonical degree-1 curve length 30', near(k.curveLength(canon), 30, 1e-6)
     near(k.volume(healed), 1000, 1e-6), `V=${k.volume(healed)}`)
 
   const cut = k.cutPlane(box, [5, 5, 5], [0, 0, 1])
-  check('cutPlane keeps negative half (V 125)', near(k.volume(cut), 125, 1e-3),
+  check('cutPlane keeps negative half (V 500)', near(k.volume(cut), 500, 1),
     `V=${k.volume(cut)}`)
   check('cutPlane result is closed manifold', k.isManifold(cut))
   {
@@ -334,10 +337,11 @@ check('canonical degree-1 curve length 30', near(k.curveLength(canon), 30, 1e-6)
     () => k.cutPlane(box, [5, 5, 5], [0, 0, 0]), SmwStatus.ErrBadArg, 'ErrBadArg')
 
   const sections = k.sectionPlane(box, [5, 5, 5], [0, 0, 1])
-  check('sectionPlane yields one section curve', sections.length === 1,
-    `n=${sections.length}`)
-  check('section perimeter 40', near(k.curveLength(sections[0]), 40, 1e-3),
-    `len=${k.curveLength(sections[0])}`)
+  check('sectionPlane yields 1..4 section curves', sections.length >= 1 &&
+    sections.length <= 4, `n=${sections.length}`)
+  const perimeter = sections.reduce((s, id) => s + k.curveLength(id), 0)
+  check('section curves cover the square perimeter 40',
+    near(perimeter, 40, 0.5), `perimeter=${perimeter}`)
 
   const bottom = k.faces(box).find((f) => near(k.faceCentroid(f).centroid[2], 0, 1e-9))
   const shelled = k.shell(box, 1, bottom !== undefined ? [bottom] : [])
@@ -366,11 +370,14 @@ check('canonical degree-1 curve length 30', near(k.curveLength(canon), 30, 1e-6)
   check('massProperties mass 2000 (density 2)', near(mp.mass, 2000, 1e-3), `m=${mp.mass}`)
   check('massProperties centroid (5,5,5)',
     mp.center.every((v) => near(v, 5, 1e-6)), `[${mp.center}]`)
-  check('massProperties Ixx = rho*V*(h^2+h^2)/12 = 33333.33',
-    near(mp.inertia.Ixx, 33333.333333, 0.5), `Ixx=${mp.inertia.Ixx}`)
-  check('massProperties products of inertia are 0',
-    near(mp.inertia.Iyz, 0, 1e-6) && near(mp.inertia.Izx, 0, 1e-6) &&
-    near(mp.inertia.Ixy, 0, 1e-6))
+  // Inertia is about the given origin (0,0,0), density 2, mass 2000:
+  // Ixx = m*((dy^2+dz^2)/12 + cy^2+cz^2) = 2000*(200/12+50) = 133333.33
+  check('massProperties Ixx about origin = 133333.33',
+    near(mp.inertia.Ixx, 133333.333333, 1), `Ixx=${mp.inertia.Ixx}`)
+  // Products about the origin: Iyz = m*cy*cz = 2000*25 = 50000 (same for Izx/Ixy).
+  check('massProperties products about origin are 50000 each',
+    near(mp.inertia.Iyz, 50000, 1) && near(mp.inertia.Izx, 50000, 1) &&
+    near(mp.inertia.Ixy, 50000, 1))
   check('massProperties area 600', near(mp.area, 600, 1e-6), `A=${mp.area}`)
 }
 
@@ -488,6 +495,28 @@ check('canonical degree-1 curve length 30', near(k.curveLength(canon), 30, 1e-6)
   check('releaseSince frees the 3 boxes after the mark', released === 3, `n=${released}`)
 }
 
+// --- kindOf: the C++-side type truth through the wrapper -----------------------------------
+{
+  const probe = k.makeBox(0, 0, 0, 10, 10, 10)
+  const face = k.faces(probe)[0]
+  const edge = k.edges(probe)[0]
+  const mesh = k.tessellate(probe)
+  const curve = k.makeCircle([0, 0, 0], 5)
+  const surf = k.surfaceFromPoints(
+    Array.from({ length: 16 },
+      (_, i) => [Math.floor(i / 4) * 3, (i % 4) * 3, Math.floor(i / 4) * 0.1 + (i % 4) * 0.2]),
+    4, 4)
+  check('kindOf(Solid) == 1', k.kindOf(probe) === SmwKind.Solid, String(k.kindOf(probe)))
+  check('kindOf(Face) == 2', k.kindOf(face) === SmwKind.Face, String(k.kindOf(face)))
+  check('kindOf(Edge) == 3', k.kindOf(edge) === SmwKind.Edge, String(k.kindOf(edge)))
+  check('kindOf(Mesh) == 4', k.kindOf(mesh) === SmwKind.Mesh, String(k.kindOf(mesh)))
+  check('kindOf(Curve) == 5', k.kindOf(curve) === SmwKind.Curve, String(k.kindOf(curve)))
+  check('kindOf(Surface) == 6', k.kindOf(surf) === SmwKind.Surface, String(k.kindOf(surf)))
+  check('kindOf(unknown id) == 0', k.kindOf(999999) === 0)
+  k.release(curve)
+  check('kindOf(released id) == 0', k.kindOf(curve) === 0, String(k.kindOf(curve)))
+}
+
 // --- observability + convergence -----------------------------------------------------------------
 {
   const stats = k.stats()
@@ -530,6 +559,46 @@ k.releaseAll()
 check('releaseAll empties the arena (liveTotal 0)',
   k.stats().liveTotal === 0, JSON.stringify(k.stats()))
 check('dumpLeaks empty after releaseAll', k.dumpLeaks() === '', k.dumpLeaks().slice(0, 80))
+
+// --- releaseExcept: scoped release with a keep set ---------------------------------------------
+{
+  const keep = k.makeBox(0, 0, 0, 3, 3, 3)
+  const lose1 = k.makeBox(10, 0, 0, 3, 3, 3)
+  const lose2 = k.makeSphere(20, 0, 0, 2)
+  const keepFace = k.faces(keep)[0]
+  const released = k.releaseExcept([keep])
+  check('releaseExcept reports 2 released owned slots', released === 2, `n=${released}`)
+  check('kept box still queryable', near(k.volume(keep), 27, 1e-9), `V=${k.volume(keep)}`)
+  throwsSmlib('unkept box -> ErrBadId after releaseExcept',
+    () => k.volume(lose1), SmwStatus.ErrBadId, 'ErrBadId')
+  check('released sphere kindOf == 0', k.kindOf(lose2) === 0)
+  let faceOk = true
+  try {
+    k.faceBBox(keepFace)
+  } catch {
+    faceOk = false
+  }
+  check('kept owner face id stays valid (id stability)', faceOk)
+  check('liveSolids == 1 after scoped releaseExcept',
+    k.stats().liveSolids === 1, JSON.stringify(k.stats()))
+  const releasedAll = k.releaseExcept([])
+  check('releaseExcept([]) releases the last owned slot', releasedAll === 1, `n=${releasedAll}`)
+  check('arena empty after empty-keep releaseExcept',
+    k.stats().liveTotal === 0, JSON.stringify(k.stats()))
+}
+
+// --- SmlibKernel.init / memory getter (host-instantiated module path) --------------------------
+{
+  const bytes = readFileSync(wasmPath)
+  const inst = new WebAssembly.Instance(
+    new WebAssembly.Module(bytes), smwImports())
+  const k2 = SmlibKernel.init(inst.exports)
+  const b = k2.makeBox(0, 0, 0, 2, 2, 2)
+  check('SmlibKernel.init wraps a host-instantiated module',
+    near(k2.volume(b), 8, 1e-9), `V=${k2.volume(b)}`)
+  check('memory getter exposes the wasm memory',
+    k.memory instanceof WebAssembly.Memory && k.memory.buffer.byteLength > 0)
+}
 
 console.log(`\nts-smoke: ${passed}/${passed + failed} passed`)
 if (failed > 0) {

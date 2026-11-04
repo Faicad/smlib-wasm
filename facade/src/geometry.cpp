@@ -404,11 +404,24 @@ int32_t smw_surface_from_points(const double* pts3, uint32_t n, uint32_t rows,
 
 // --- solid constructors from curves ------------------------------------------
 
-// Planar face(s) bounded by closed loop(s) of planar curves. ONLY owned
-// Curve slots are accepted: SmApiCreatePlanarFaces consumes its curves on
-// success (SmApiTrimmedSurfaces.h:58-60), and handing it a brep-owned edge
-// curve would corrupt the owning brep. On success the curve slots are
-// tombstoned (dead but never disposed); on failure they stay live.
+// Planar face(s) bounded by closed loop(s) of planar curves. SmApiCreate-
+// PlanarFaces consumes its curves on success (SmApiTrimmedSurfaces.h:58-60):
+// the result's edges take over the SmCurve objects by flipping each curve's
+// owner back-pointer (SmEdge::SetCurve), and ~SmEdge deletes a curve only
+// when the curve's owner back-pointer still points at that edge. A brep-
+// owned (borrowed) curve is therefore safe to hand over: when the old owner
+// is released its edge destructors see owner != this and skip the delete;
+// the result deletes the curve exactly once. This mirrors L1's
+// addHolesInFace, which fed faceOuterCurves (borrowed) straight through.
+// Success contract: owned Curve slots (owner == 0) are tombstoned; borrowed
+// slots keep their owner bookkeeping and die with their owner's cascade.
+// Failure contract: slots stay live. A borrowed curve already installed in
+// the kernel's partial brep has its owner back-pointer cleared on detach, so
+// it leaks its object when the old owner dies (failure path only; L1 had the
+// same leak). Batch releases (release_all / release_except / release_since)
+// run in ascending id order, so the old owner is always deleted before the
+// result. A direct release of the result while the old owner stays live
+// dangles the old owner's edges -- the same exposure L1's raw pointers had.
 int32_t smw_planar_faces(const uint32_t* curveIds, uint32_t n,
                          uint32_t* outId) {
   SMW_BEGIN
@@ -427,13 +440,6 @@ int32_t smw_planar_faces(const uint32_t* curveIds, uint32_t n,
       return fail(r, "smw_planar_faces: not a live curve id " +
                          std::to_string(curveIds[i]));
     }
-    const Slot* s = K().find(curveIds[i]);
-    if (s == nullptr || s->owner != 0) {
-      return fail(Status::ErrBadArg,
-                  "smw_planar_faces: curve id " +
-                      std::to_string(curveIds[i]) +
-                      " is brep-owned; pass an owned curve");
-    }
     curves.Add(static_cast<SmCurve*>(p));
   }
   SmBrep* result = nullptr;
@@ -442,9 +448,14 @@ int32_t smw_planar_faces(const uint32_t* curveIds, uint32_t n,
     // Failure contract: curves stay caller-owned, slots stay live.
     return fail(Status::ErrKernel, "SmApiCreatePlanarFaces failed", st);
   }
-  // Success contract: the result owns the curves now; the ids must stop
-  // being releasable without a double free, so they die untombstoned-style.
-  for (uint32_t i = 0; i < n; i++) K().tombstone(curveIds[i]);
+  // Success contract: the result owns the curves now. Owned slots must stop
+  // being releasable without a double free, so they die tombstone-style;
+  // borrowed slots keep their owner bookkeeping (their objects moved to the
+  // result through the owner back-pointer).
+  for (uint32_t i = 0; i < n; i++) {
+    const Slot* s = K().find(curveIds[i]);
+    if (s != nullptr && s->owner == 0) K().tombstone(curveIds[i]);
+  }
   *outId = K().store(Kind::Solid, result);
   SMW_END
 }
@@ -581,8 +592,64 @@ int32_t smw_loft(const uint32_t* counts, uint32_t nProfiles,
   SMW_END
 }
 
-// --- sub-shape capture -------------------------------------------------------
+// Sweeps a coplanar closed profile along an ordered planar path — the general
+// "extrude along a curve" op that linear_sweep (straight) and loft (sections)
+// cannot express.
+//
+// SMLib's SmApiCreateSweepAlongPlanarPath is a *pure producer*: inputs are
+// unchanged (so the caller's profile/path curve slots stay live and are not
+// tombstoned, unlike smw_planar_faces which consumes owned curves).
+//
+// `moveProfile`: TRUE anchors the profile's bbox centre to the path start,
+// FALSE anchors the first profile-curve point there. The kernel ALWAYS
+// relocates the profile to the path start — that is the only anchoring it
+// offers — so a profile drawn off the path start is translated. L1's occt
+// path (sweepPipeShell) does not relocate; callers that need the profile to
+// stay put must keep it at the path start (the normal sketch-on-origin case).
+//
+// `capEnds`: 0 none, 1 profile/start, 2 far/path, 3 both. A solid needs 3 for
+// an open path (the closed-path case ignores it).
+int32_t smw_sweep_planar_path(const uint32_t* profileIds, uint32_t nProfile,
+                              const uint32_t* pathIds, uint32_t nPath,
+                              int32_t moveProfile, int32_t capEnds,
+                              uint32_t* outId) {
+  SMW_BEGIN
+  if (outId == nullptr) return fail(Status::ErrNullOut, "outId is null");
+  if (!K().initialized()) {
+    return fail(Status::ErrNotInitialized, "call smw_init first");
+  }
+  if (profileIds == nullptr || nProfile == 0) {
+    return fail(Status::ErrBadArg,
+                "smw_sweep_planar_path: need >= 1 profile curve id");
+  }
+  if (pathIds == nullptr || nPath == 0) {
+    return fail(Status::ErrBadArg,
+                "smw_sweep_planar_path: need >= 1 path curve id");
+  }
+  if (capEnds < 0 || capEnds > 3) {
+    return fail(Status::ErrBadArg,
+                "smw_sweep_planar_path: capEnds must be 0|1|2|3");
+  }
+  SmTArray<SmCurve*> profile;
+  Status r = resolveCurveArray(profileIds, nProfile, "smw_sweep_planar_path",
+                               profile);
+  if (r != Status::Ok) return static_cast<int32_t>(r);
+  SmTArray<SmCurve*> path;
+  r = resolveCurveArray(pathIds, nPath, "smw_sweep_planar_path", path);
+  if (r != Status::Ok) return static_cast<int32_t>(r);
+  SmBrep* result = nullptr;
+  long st = SmApiCreateSweepAlongPlanarPath(profile, path,
+                                            moveProfile ? TRUE : FALSE,
+                                            capEnds, result);
+  Id id = 0;
+  Status s =
+      storeSolid(result, st, "SmApiCreateSweepAlongPlanarPath", id);
+  if (s != Status::Ok) return static_cast<int32_t>(s);
+  *outId = id;
+  SMW_END
+}
 
+// --- sub-shape capture -------------------------------------------------------
 // Captures the solid's edges as borrowed Edge slots (find-or-create, plan
 // §5.4). Same two-call shape as smw_get_faces: on a too-small buffer the
 // needed count is still written, then ErrBadArg is returned.
@@ -926,6 +993,15 @@ int32_t smw_cut_plane(uint32_t solidId, double px, double py, double pz,
   // nothing to remove, the copy is the answer. Entirely on the positive
   // side: the cut would annihilate the solid -- refuse rather than return an
   // empty body. Only straddling planes reach the boolean.
+  //
+  // The comparison is tolerant on purpose. This bbox is SMLib's *loose* one and
+  // carries ~2e-5 absolute slop (a 10x20x30 box reports z=[-15.00002,15.00002]),
+  // so an exact `w >= 0` splits a plane that merely touches a face into the
+  // "straddling" branch. The boolean then runs against a half-space box
+  // *coplanar* with that face and yields a brep with degenerate faces --
+  // tessellation later fails with `ConvertToPolyBrep failed`, which reads as a
+  // mesher bug but originates here. Tangency must be a no-op copy instead.
+  const double tol = 5e-6 * (size > 0.0 ? size : 1.0);
   bool allNeg = true;
   bool allPos = true;
   for (int i = 0; i < 8; ++i) {
@@ -933,8 +1009,8 @@ int32_t smw_cut_plane(uint32_t solidId, double px, double py, double pz,
     const double qy = (i & 2) ? mx.y : mn.y;
     const double qz = (i & 4) ? mx.z : mn.z;
     const double w = (qx - px) * ux + (qy - py) * uy + (qz - pz) * uz;
-    if (w >= 0.0) allNeg = false;
-    if (w <= 0.0) allPos = false;
+    if (w > tol) allNeg = false;
+    if (w < -tol) allPos = false;
   }
   BatchScope scope;
   SmBrep* copy = nullptr;

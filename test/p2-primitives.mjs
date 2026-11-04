@@ -113,6 +113,24 @@ expectFail('scale_by_pt on a face id -> ErrWrongKind',
     x.smw_transform_matrix(faceOfBox, t.allocF64(12)), Status.ErrWrongKind)
 }
 
+{
+  // GOTCHA: rotation convention lock-in. smw_transform_matrix takes
+  // row-major 3x4 [R|t] with STANDARD column-vector semantics (p' = R*p + t)
+  // -- the facade transposes internally to feed SmBrep::Transform, which
+  // applies the transposed rotation. Rz(90) on a [0,10]^2 box footprint must
+  // land at x in [-10,0], y in [0,10]; the transposed reading would give
+  // x in [0,10], y in [-10,0].
+  const rbox = t.make(x.smw_make_box, 0, 0, 0, 10, 10, 10)
+  const mP = t.allocF64(12)
+  const m = [0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0]
+  for (let i = 0; i < 12; i++) t.f64()[(mP >>> 3) + i] = m[i]
+  expectOk('transform_matrix Rz90 returns Ok', x.smw_transform_matrix(rbox, mP))
+  t.free(mP)
+  const bb = t.bbox(rbox)
+  t.check('transform_matrix Rz90: standard convention, bbox == [-10,0,0, 0,10,10]',
+    bb.every((v, i) => near(v, [-10, 0, 0, 0, 10, 10][i], 1e-6)), `[${bb}]`)
+}
+
 // --- dump_leaks ------------------------------------------------------------------
 
 {

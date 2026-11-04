@@ -14,6 +14,7 @@
 //     wasm call.
 import { loadSmlibWasm, type SmlibWasmSource } from './loader.js'
 import {
+  bindSmlibRuntime,
   SmwKind,
   SmwMergeOp,
   SmwStatus,
@@ -180,6 +181,23 @@ export class SmlibKernel {
 
   static wrap(exports: SmwRawExports): SmlibKernel {
     return new SmlibKernel(exports)
+  }
+
+  /**
+   * Wrap raw exports from a module the host instantiated itself (WeChat
+   * worker, node loader) and run smw_init. Same as create() minus the
+   * loading step.
+   */
+  static init(exports: SmwRawExports): SmlibKernel {
+    bindSmlibRuntime(exports)
+    const k = new SmlibKernel(exports)
+    k.ok(k.x.smw_init(), 'smw_init')
+    return k
+  }
+
+  /** The wasm memory; for hosts that observe heap growth (leak probes). */
+  get memory(): WebAssembly.Memory {
+    return this.x.memory
   }
 
   // --- memory helpers -------------------------------------------------------
@@ -507,9 +525,11 @@ export class SmlibKernel {
   }
 
   /**
-   * Planar sheet from >= 1 boundary curves. On success the input curves are
-   * CONSUMED (their ids become invalid — the result owns them); on failure
-   * they stay live and caller-owned.
+   * Planar sheet from >= 1 boundary curves. On success owned input curves
+   * are CONSUMED (their ids become invalid — the result owns them); brep-
+   * owned (borrowed) curves transfer to the result through the curve's
+   * owner back-pointer — their slots stay live and the source solid stays
+   * intact. On failure all inputs stay live and caller-owned.
    */
   planarFaces(curves: readonly CurveId[]): SolidId {
     const buf = this.malloc(Math.max(4, curves.length * 4), 'planarFaces')
@@ -584,6 +604,37 @@ export class SmlibKernel {
     } finally {
       this.free(countsBuf)
       this.free(curvesBuf)
+      this.free(out)
+    }
+  }
+
+  /**
+   * Sweep a coplanar closed profile along an ordered planar path (general
+   * "extrude along a curve"). Pure producer — the profile/path curve slots stay
+   * live, unlike planarFaces which consumes owned input curves.
+   *
+   * The kernel always relocates the profile to the path start; `moveProfile`
+   * picks the reference point (bbox centre vs first profile point).
+   * `capEnds`: 0 none, 1 start, 2 end, 3 both (use 3 for a solid on an open path).
+   */
+  sweepAlongPlanarPath(
+    profile: readonly CurveId[], path: readonly CurveId[], moveProfile = true, capEnds = 3,
+  ): SolidId {
+    const pBuf = this.malloc(Math.max(4, profile.length * 4), 'sweepAlongPlanarPath')
+    const qBuf = this.malloc(Math.max(4, path.length * 4), 'sweepAlongPlanarPath')
+    const out = this.malloc(4, 'sweepAlongPlanarPath')
+    try {
+      if (profile.length > 0) this.u32At(pBuf, profile.length).set(profile)
+      if (path.length > 0) this.u32At(qBuf, path.length).set(path)
+      this.ok(
+        this.x.smw_sweep_planar_path(pBuf, profile.length, qBuf, path.length,
+          moveProfile ? 1 : 0, capEnds, out),
+        'smw_sweep_planar_path',
+      )
+      return this.u32At(out, 1)[0] as SolidId
+    } finally {
+      this.free(pBuf)
+      this.free(qBuf)
       this.free(out)
     }
   }
@@ -914,7 +965,7 @@ export class SmlibKernel {
     }
   }
 
-  /** Face surface kind: {0=plane, 1=nurbs, 2=cylinder, 3=cone, 4=sphere, 5=torus}. */
+  /** Face surface kind: 0=plane 1=cylinder 2=cone 3=sphere 4=torus 5=bspline 6=other. */
   surfaceType(face: FaceId): number {
     const out = this.malloc(4, 'surfaceType')
     try {
@@ -1241,7 +1292,37 @@ export class SmlibKernel {
     }
   }
 
+  /**
+   * Release every live owned slot whose id is not in `keep`. Borrowed
+   * sub-shape registrations follow their owners: a kept owner's face/edge
+   * ids stay valid (id stability), a released owner's die with it. Returns
+   * how many owned slots were released.
+   */
+  releaseExcept(keep: readonly number[]): number {
+    const n = keep.length
+    const buf = n > 0 ? this.malloc(n * 4, 'releaseExcept') : 0
+    const out = this.malloc(4, 'releaseExcept')
+    try {
+      if (n > 0) this.u32At(buf, n).set(keep)
+      this.ok(this.x.smw_release_except(buf, n, out), 'smw_release_except')
+      return this.u32At(out, 1)[0]
+    } finally {
+      this.free(buf)
+      this.free(out)
+    }
+  }
+
   // --- observability ----------------------------------------------------------------------
+
+  /**
+   * The C++-side kind of an id: 0 when unknown, dead, or swept, otherwise a
+   * SmwKind value (1=Solid 2=Face 3=Edge 4=Mesh 5=Curve 6=Surface). Hosts
+   * use this to tell owned results they must release from borrowed
+   * sub-shape registrations they must not.
+   */
+  kindOf(id: SolidId | FaceId | EdgeId | MeshId | CurveId | SurfaceId | number): number {
+    return this.x.smw_kind_of(id)
+  }
 
   liveCount(kind: keyof typeof SmwKind): number {
     return this.x.smw_live_count(SmwKind[kind])
@@ -1292,7 +1373,7 @@ export class SmlibKernel {
   }
 }
 
-export { SmwKind, SmwMergeOp, SmwStatus } from './raw.js'
+export { SmwKind, SmwMergeOp, SmwStatus, smwImports } from './raw.js'
 export type { SmwRawExports } from './raw.js'
 export { loadSmlibWasm } from './loader.js'
 export type { SmlibWasmSource } from './loader.js'

@@ -4,7 +4,7 @@
 // Edge slots (the edge's trimmed interval).
 //
 // Run: node test/p2-curves.mjs [--wasm <path>]
-import { loadWasm, harness, Status, StatusName, Kind } from './lib.mjs'
+import { loadWasm, harness, rebindRuntime, Status, StatusName, Kind } from './lib.mjs'
 
 const wasmArgIdx = process.argv.indexOf('--wasm')
 const x = loadWasm(wasmArgIdx >= 0 ? process.argv[wasmArgIdx + 1] : undefined)
@@ -26,6 +26,7 @@ const { expectOk, expectFail, near } = t
   t2.free(outP)
   t.check('creator before smw_init -> ErrNotInitialized (fresh instance)', ok,
     `status=${StatusName[st] ?? st} msg="${t2.readMessage()}"`)
+  rebindRuntime(x)
 }
 
 expectOk('smw_init', x.smw_init())

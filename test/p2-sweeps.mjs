@@ -65,11 +65,45 @@ const probeBox = t.make(x.smw_make_box, 0, 0, 0, 5, 5, 5)
     x.smw_live_count(Kind.Curve) === 0,
     `live=${x.smw_live_count(Kind.Curve)}`)
 
-  // A brep-owned (borrowed) curve is rejected: the result would own it and
-  // the solid still would too.
+  // Brep-owned (borrowed) curves are accepted: ownership transfers to the
+  // result through the curve's owner back-pointer (~SmEdge deletes a curve
+  // only when it still owns it). Failure leaves the borrowed slot live.
   const borrowed = t.make(x.smw_edge_to_curve, t.getEdges(probeBox)[0])
-  expectFail('planar_faces rejects a brep-owned curve -> ErrBadArg',
-    x.smw_planar_faces(idBuf([borrowed]), 1, t.allocU32(1)), Status.ErrBadArg)
+  expectFail('planar_faces with an open borrowed curve fails (open loop)',
+    x.smw_planar_faces(idBuf([borrowed]), 1, t.allocU32(1)), Status.ErrKernel)
+  const borrowedLenP = t.allocF64(1)
+  t.check('failed planar_faces leaves the borrowed curve slot live',
+    x.smw_curve_length(borrowed, borrowedLenP) === Status.Ok)
+  t.free(borrowedLenP)
+
+  // Success with a borrowed CLOSED curve: the source solid stays intact, the
+  // borrowed slot stays live (its object moved to the result), and the new
+  // sheet carries the geometry.
+  const circ = t.make(x.smw_make_circle, 0, 0, 0, 5)
+  const cyl = t.make(x.smw_linear_sweep, idBuf([circ]), 1, 0, 0, 1, 10, 1)
+  const closedBorrowed = (() => {
+    for (const e of t.getEdges(cyl)) {
+      const cP = t.allocU32(1)
+      if (x.smw_edge_to_curve(e, cP) !== Status.Ok) { t.free(cP); continue }
+      const c = t.readU32(cP)
+      t.free(cP)
+      const closedP = t.allocU32(1)
+      const closed = x.smw_curve_is_closed(c, closedP) === Status.Ok &&
+        t.readU32(closedP) === 1
+      t.free(closedP)
+      if (closed) return c
+    }
+    throw new Error('no closed edge on cylinder')
+  })()
+  const bSheet = t.make(x.smw_planar_faces, idBuf([closedBorrowed]), 1)
+  t.check('planar_faces of a borrowed circle -> disc area pi*25',
+    near(t.area(bSheet), 78.53981633974483, 0.5), `area=${t.area(bSheet)}`)
+  const bLenP = t.allocF64(1)
+  t.check('borrowed slot stays live after the transfer',
+    x.smw_curve_length(closedBorrowed, bLenP) === Status.Ok)
+  t.free(bLenP)
+  t.check('source cylinder intact after its curve transferred',
+    near(t.volume(cyl), 785.3981633974483, 1), `V=${t.volume(cyl)}`)
 }
 
 // --- linear_sweep -------------------------------------------------------------------

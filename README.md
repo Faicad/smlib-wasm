@@ -1,99 +1,63 @@
 # smlib-wasm
 
-SMLib / SM_API（usd-brep）的 **托管边界** wasm 封装。目的不是再包一层 API，而是让一类 bug
-从「可能发生」变成「不可能发生」。
+SMLib / SM_API 的托管边界 wasm 封装。JS 侧只持有不透明 arena id，C++ 侧负责对象所有权、类型检查、批量释放和错误码。
 
-## 为什么要这个项目
+## 为什么需要这个包
 
-现网 `smlib_standalone.wasm` 把裸 C++ 堆指针（`SmBrep*` / `SmFace*`）直接交给 JS。于是
-faijs 的 `smlib-kernel` 适配器被迫在 TypeScript 里手写一个 GC：每个句柄的生死、每条失败分支
-该不该 delete、每个 face 指针能不能喂给强类型 API，全靠人记账。踩错一条就是
-`memory access out of bounds` / `SM 1007`，在微信端表现为**杀进程、无堆栈、每次不同**。
+旧 `smlib_standalone.wasm` 把裸 C++ 堆指针（`SmBrep*` / `SmFace*` / `SmEdge*`）直接交给 JS，faijs 只能在 TypeScript 侧自行维护句柄集合和释放舞步。这种方式容易把分支漏删、类型混用或已释放指针再次使用，错误在微信端可能表现为杀进程且没有稳定堆栈。
 
-而 `occt-wasm` 没有这类问题，因为它在 C++ facade 里放了一层 arena：JS 拿到的是不透明索引，
-不是指针。于是：
+本包把所有权收回到 C++ wasm arena：
 
-- 不存在「对已释放索引解引用」——索引查不到就是错误码；
-- 最坏结果是泄漏而不是崩溃，且泄漏可观测（`shapeCount`）；
-- 子形状与实体同一类型系统，没有「把 face 当 brep 传」这类类型混淆。
+- JS 只拿到 `uint32_t` branded id，拿不到裸指针；
+- 不存在的槽位、类型不符或重复释放返回明确错误码；
+- `releaseExcept(keep)` / `releaseAll()` 在 C++ 侧批量回收；
+- 瞬时 Face / Edge 不进入 JS 持久句柄表，Solid / Mesh 的生命周期由运行时缓存显式管理。
 
-本项目把同一套边界移植到 smlib。
+## 两个 EH 产物
 
-## 两条产物线
+| 产物 | EH 模型 | 适用宿主 | 关键约束 |
+|---|---|---|---|
+| `wasm/smlib_wasm.wasm` | native wasm EH（`-fwasm-exceptions`） | Node / web | `env.invoke_*=0`，无 cxa/setThrew 导入 |
+| `wasm/smlib_wasm.js-eh.wasm` | JS EH（`-sDISABLE_EXCEPTION_CATCHING=0`） | 微信 / iOS | 无 wasm `tag` 段；宿主提供 `invoke_*` 与最小 C++ EH stub |
 
-| 目标 | 产物 | 用途 |
-|---|---|---|
-| arena facade | `build/out/smlib_wasm.wasm` | 长期目标：替换 faijs 的手写 GC |
-| raw drop-in | `build/raw*/smlib_standalone.wasm` | 与现网同导出集，只换构建方式 / EH 模型 |
+编译期和链接期必须使用同一 EH 模型；两种模型的 object 目录和输出目录分离，不能混用。
 
-### raw 的两个 EH 模型
-
-```
-node scripts/compile-smlib.mjs [--eh-model wasm|js]
-node scripts/build-raw.mjs      [--eh-model wasm|js]
-```
-
-| 模型 | flags | `tag` 段 | `env.invoke_*` | 适用 |
-|---|---|---|---|---|
-| `wasm` | `-fwasm-exceptions` | 有 | **0** | node / web |
-| `js` | `-sDISABLE_EXCEPTION_CATCHING=0` | **无** | ~236 | **微信真机** |
-
-编译期与链接期必须用同一模型，否则 wasm-ld 报 `undefined symbol: __cpp_exception`。
-
-**微信 iOS 不支持原生 wasm EH**：带 `tag` 段的模块在 `WXWebAssembly.instantiate` 阶段即
-`CompileError: invalid wasm file`，且只在 iOS 真机复现（模拟器 / 安卓 / node 全通过）。
-所以真机目标必须走 `js` 模型。
-
-顺带查明：现网那 237 个 `invoke_*` 的根因**不是**「缺 `-fwasm-exceptions`」，而是
-`link.rsp` 里**多了一条** `-sDISABLE_EXCEPTION_CATCHING=0`（emcc ≥ 4.0 默认已是原生 wasm EH）。
+微信 iOS 不接受带原生 EH `tag` 段的模块，因此小程序打包脚本固定选择 JS EH 产物；Node / web 测试使用 native EH 产物。
 
 ## 边界不变量
 
-| | 内容 |
+| 不变量 | 说明 |
 |---|---|
-| I1 | 指针永不过境。引用一律是 `uint32_t` id |
-| I2 | 每个入口都经 `resolve(id, expectedKind)`：不存在 → `ErrBadId`，类型不符 → `ErrWrongKind` |
-| I3 | 子形状 slot 携带 owner 的拓扑代次；owner 拓扑一变即 `ErrStaleSubshape`，不是 UAF |
-| I4 | 任何改写 owner 拓扑的操作都要 `bumpTopology` |
-| I5 | id 单调递增、永不复用，不存在 ABA |
-| — | C++ 异常永不出境：每个导出都 try/catch，`bad_alloc` → `ErrOom` |
+| I1 | C++ 裸指针永不出现在 JS 接口中；引用一律为 `uint32_t` id |
+| I2 | 入口按期望类型解析 id；死槽 / 错类型返回错误码 |
+| I3 | borrowed Face / Edge / Curve 由 owner 拓扑代次保护，owner 释放后不可再按旧 id 使用 |
+| I4 | C++ 异常不跨 wasm 边界抛出；导出层捕获并转换为错误码 |
+| I5 | JS 持久注册表只跟踪真正由 JS 保留的 Solid / Mesh；临时拓扑对象不进入持久表 |
 
-详见 `facade/include/smlib_kernel.h` 头注释与 `test/p1-ownership.mjs`。
+实现约束见 `facade/include/smlib_kernel.h`、`test/p0-smoke.mjs` 与 `test/p1-ownership.mjs`。
 
-## 构建要求（系统工具链，无隔离环境）
+## 构建要求
 
-- emsdk 5.0.3（`C:\emsdk`），`emcc` / `wasm-opt` 直调
-- 系统 node（`C:\Program Files\NODEJS\node.exe`）
-- usd-brep 源码树：`--usd-brep C:\my\Faicad\usd-brep`
+- emsdk / emcc / wasm-opt 可执行；脚本默认使用 `C:\emsdk\upstream\emscripten\emcc.bat` 与 `C:\emsdk\upstream\bin\wasm-opt.exe`，也可用 CLI 参数覆盖。
+- Node >= 20。
+- usd-brep SMLib / SM_API 源码树默认位于 `C:\my\Faicad\usd-brep`，可用 `--usd-brep` 覆盖。
 
+```bash
+npm run build:obj          # 默认编译 native EH 对象到 build/obj
+npm run build:wasm         # native EH 链接、压缩、门禁，并复制到 wasm/smlib_wasm.wasm
+npm run build:wasm:js      # JS EH 链接、压缩、门禁，并复制到 wasm/smlib_wasm.js-eh.wasm
+npm run build:ts           # 编译 ts/src -> dist
 ```
-node scripts/compile-smlib.mjs && node scripts/build-raw.mjs          # node/web 目标
-node scripts/build-raw.mjs --eh-model js                              # 真机目标（需同模型对象）
-node scripts/link.mjs                                                 # arena facade
+
+每个链接目标自动执行门禁：native 产物不得含 `invoke_*` / cxa / setThrew 导入；JS EH 产物不得含 wasm `tag` 段；brotli 体积不得超过脚本内上限。
+
+## 测试
+
+```bash
+npm test          # Node native EH p0 冒烟 + p1 所有权 / graveyard / UAF 直测
+npm run test:js-eh
 ```
 
-### 门禁
+## 包形态
 
-每个目标构建完自动校验：导出 vs 现网基线零缺失、EH 形态（wasm 模型 `invoke_*==0`；
-js 模型无 `tag` 段且过 3d_editor 的 iOS 特性探针）、brotli 体积。任一不过则非零退出。
-
-## 状态
-
-已完成：arena 内核（I1–I5 + BatchScope + graveyard + `detach`）、TS 层（brand 分型 + Scope +
-三宿主 loader）、raw 双模型构建链与门禁、P0/P1 测试（14/14、18/18）、
-端到端升版安装链路（faijs 0.45.18 → 3d_editor，lockstep / weapp build+audit / 根单测全过）。
-
-未完成：mesh slot、**P2 全量 L1 面（96 个算子）**、P3 faijs 侧切换（删除 `handleRegistry.ts`、
-改写 `subShapeHashOf`）、P0-b 真机三层验证。
-
-完整进度、实测数据与执行中发现的问题见
-`3d_editor/docs/plans/2026-10-29-smlib-wasm-project-plan.md` §13–§15。
-
-## 一个必须先知道的事实
-
-**faijs 的 npm 包不包含 vendored wasm**（`packages/core/package.json` 的 `files` 只有 `dist`）。
-内容级比对 0.45.17 / 0.45.18 两个 tarball：只有 `package/package.json` 的 `version` 一行不同。
-所以：
-
-- 换 `faijs/packages/core/vendor/smlib-wasm/` 只影响 faijs 自己的 node 测试；
-- 真机内核是 `3d_editor/packages/weapp/src/smlib/smlib_standalone.wasm`，**另一份，要单独换**。
+`package.json` 的 `files` 仅包含 `dist` 与 `wasm`；构建脚本、facade 源码和测试不进入发布 tarball。faijs core 不把 wasm 作为 runtime dependency，避免 tarball 内嵌大二进制；宿主安装图通过上层项目解析 `@faicad/smlib-wasm` 的 `./wasm` 与 `./wasm/js-eh` 子路径导出。

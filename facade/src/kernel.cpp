@@ -4,6 +4,9 @@
 // knows how to destroy a payload.
 #include "smlib_kernel.h"
 
+#include <algorithm>
+#include <unordered_set>
+
 namespace smw {
 
 Kernel& Kernel::instance() {
@@ -149,6 +152,12 @@ void Kernel::releaseAll() {
   std::vector<Id> ids;
   ids.reserve(slots_.size());
   for (const auto& kv : slots_) ids.push_back(kv.first);
+  // Ascending id == creation order. slots_ iterates arbitrarily
+  // (unordered_map); a payload transferred out of an older slot into a
+  // younger one (smw_planar_faces consuming a borrowed curve) must have the
+  // original owner deleted first, or its ~SmEdge reads the owner
+  // back-pointer of a curve the younger slot already deleted.
+  std::sort(ids.begin(), ids.end());
   for (Id id : ids) release(id);
 }
 
@@ -157,8 +166,40 @@ uint32_t Kernel::releaseSince(Id mark) {
   for (const auto& kv : slots_) {
     if (kv.first >= mark) ids.push_back(kv.first);
   }
+  std::sort(ids.begin(), ids.end());
   uint32_t n = 0;
   for (Id id : ids) {
+    if (release(id)) ++n;
+  }
+  return n;
+}
+
+uint32_t Kernel::releaseExcept(const Id* keepIds, uint32_t nKeep) {
+  std::unordered_set<Id> keep;
+  if (keepIds != nullptr) keep.insert(keepIds, keepIds + nKeep);
+  std::vector<Id> toRelease;
+  std::vector<Id> toErase;
+  for (const auto& kv : slots_) {
+    const Slot& s = kv.second;
+    if (!s.alive) {
+      // Owner release/tombstone/detach/bumpTopology mark their borrowers dead
+      // but leave the registration in the table; sweep them here so
+      // once-per-statement calls cannot grow the arena without bound.
+      // In graveyard mode dead entries stay for ErrUseAfterRelease diagnosis.
+      if (!graveyardEnabled_) toErase.push_back(kv.first);
+      continue;
+    }
+    if (keep.find(kv.first) != keep.end()) continue;
+    const bool borrowed = s.kind == Kind::Face || s.kind == Kind::Edge ||
+                          (s.kind == Kind::Curve && s.owner != 0);
+    if (!borrowed) toRelease.push_back(kv.first);
+  }
+  for (Id id : toErase) slots_.erase(id);
+  // Ascending id == creation order (slots_ iterates arbitrarily): an owner
+  // whose payload was transferred into a younger slot is released first.
+  std::sort(toRelease.begin(), toRelease.end());
+  uint32_t n = 0;
+  for (Id id : toRelease) {
     if (release(id)) ++n;
   }
   return n;

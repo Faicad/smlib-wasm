@@ -9,7 +9,7 @@
 // the `WebAssembly.instantiate` convenience overloads: their return type flips
 // between Instance and {instance, module} depending on which overload wins, and
 // getting that wrong is a compile-time surprise, not a runtime one.
-import { smwImports, type SmwRawExports } from './raw.js'
+import { bindSmlibRuntime, smwImports, type SmwRawExports } from './raw.js'
 
 export interface WechatWebAssembly {
   instantiate(
@@ -35,6 +35,7 @@ function instantiateExports(
   imports: WebAssembly.Imports,
 ): SmwRawExports {
   const instance = new WebAssembly.Instance(module, imports)
+  bindSmlibRuntime(instance.exports as SmwRawExports)
   return instance.exports as SmwRawExports
 }
 
@@ -78,7 +79,9 @@ export async function loadSmlibWasm(
         throw new Error('WXWebAssembly is not available on this host')
       }
       const instance = await wx.instantiate(source.path, imports)
-      return instance.exports as SmwRawExports
+      const exports = instance.exports as SmwRawExports
+      bindSmlibRuntime(exports)
+      return exports
     }
   }
 }

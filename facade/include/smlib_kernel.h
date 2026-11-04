@@ -142,6 +142,14 @@ class Kernel {
   Id checkpoint() const { return nextId_; }
   uint32_t releaseSince(Id mark);
 
+  // Release every live owned slot whose id is not in `keepIds`. Borrowed
+  // sub-shape registrations are governed by their owners: they survive while
+  // the owner survives (id stability for face hashes) and die with it.
+  // Dead registrations left behind by owner release are swept while the
+  // graveyard is off, which is what keeps the arena bounded when a host
+  // calls this once per statement. Returns how many live slots were released.
+  uint32_t releaseExcept(const Id* keepIds, uint32_t nKeep);
+
   // I4: call after any op that rewrites this owner's topology.
   void bumpTopology(Id owner);
 

@@ -6,6 +6,7 @@
 import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { bindSmlibRuntime, createSmlibModuleImports } from '../dist/raw.js'
 
 export const REPO = resolve(fileURLToPath(new URL('../', import.meta.url)))
 
@@ -28,9 +29,21 @@ export const StatusName = Object.fromEntries(
 
 export const Kind = { Solid: 1, Face: 2, Edge: 3, Mesh: 4, Curve: 5, Surface: 6 }
 
+const jsEhInstances = new WeakSet()
+
 export function loadWasm(wasmPath = join(REPO, 'build', 'out', 'smlib_wasm.wasm')) {
   const bytes = readFileSync(wasmPath)
   const mod = new WebAssembly.Module(bytes)
+  // JS-EH modules carry env.invoke_*/__cxa_* imports: instantiate them through
+  // the dist runtime (the same one the WeChat worker uses) instead of the
+  // native-only stub set, so every p2 file can run against either EH model:
+  //   node test/p2-ops.mjs --wasm wasm/smlib_wasm.js-eh.wasm
+  if (WebAssembly.Module.imports(mod).some((i) => i.module === 'env')) {
+    const inst = new WebAssembly.Instance(mod, createSmlibModuleImports(mod))
+    bindSmlibRuntime(inst.exports)
+    jsEhInstances.add(inst.exports)
+    return inst.exports
+  }
   let inst = null
   const wasi = {
     clock_time_get: () => 0,
@@ -55,6 +68,14 @@ export function loadWasm(wasmPath = join(REPO, 'build', 'out', 'smlib_wasm.wasm'
     },
   })
   return inst.exports
+}
+
+// The dist runtime is a per-process singleton (same constraint as emcc's own
+// glue), so a JS-EH instance only works while it is the bound one. Tests that
+// instantiate a second JS-EH module (instance-isolation gates) must hand the
+// binding back before touching the main instance again. No-op for native.
+export function rebindRuntime(x) {
+  if (jsEhInstances.has(x)) bindSmlibRuntime(x)
 }
 
 export function harness(x) {
