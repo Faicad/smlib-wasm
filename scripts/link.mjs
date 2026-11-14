@@ -151,6 +151,9 @@ const linkArgs = [
   '-msimd128',
   '-mtail-call',
   '-O3',
+  // emsdk >= 4.x: linking only .o files defaults to the C runtime unless told
+  // otherwise, which leaves undefined C++ symbols (operator new, __cxa_*...).
+  '-sDEFAULT_TO_CXX',
   ...(cfg.ehModel === 'js'
     ? ['-sDISABLE_EXCEPTION_CATCHING=0']
     : ['-fwasm-exceptions']),
