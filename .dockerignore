@@ -1,0 +1,5 @@
+# Docker build context hygiene: .git holds the gitcode oauth token in the
+# remote URL and must never be baked into an image.
+.git
+node_modules
+dist
