@@ -591,6 +591,21 @@ throwsSmlib('importStep with empty bytes -> ErrBadArg (wrapper guard)',
 }
 
 // --- releaseAll convergence --------------------------------------------------------------------------
+// --- projection wrapper smoke (projectHlr / release) ---------------------------
+{
+  const box = k.makeBox(0, 0, 0, 4, 5, 6)
+  const p = k.projectHlr(box, { origin: [0, 0, 0], direction: [0, 0, 1], xAxis: [1, 0, 0] }, { tol3d: 1e-3 })
+  check('projectHlr returns typed line curves',
+    p.result.curves.length === 8 && p.result.curves.every((c) => c.kind === 'line'),
+    `n=${p.result.curves.length}`)
+  check('projectHlr visible=4 hidden=4',
+    p.result.curves.filter((c) => c.visibility === 'visible').length === 4 &&
+    p.result.curves.filter((c) => c.visibility === 'hidden').length === 4)
+  k.release(p.id)
+  check('release(projection) invalidates id', k.kindOf(p.id) === 0)
+  k.release(box)
+}
+
 k.releaseAll()
 check('releaseAll empties the arena (liveTotal 0)',
   k.stats().liveTotal === 0, JSON.stringify(k.stats()))
