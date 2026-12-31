@@ -1,6 +1,6 @@
 {
   "name": "@faicad/smlib-wasm",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Managed-boundary wasm facade over SMLib/SM_API: opaque arena ids instead of raw C++ pointers",
   "type": "module",
   "main": "dist/index.js",

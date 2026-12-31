@@ -965,7 +965,7 @@ export class SmlibKernel {
     }
   }
 
-  /** Face surface kind: 0=plane 1=cylinder 2=cone 3=sphere 4=torus 5=bspline 6=other. */
+  /** Face surface kind: 0=plane 1=cylinder 2=cone 3=sphere 4=torus 5=bspline 6=other 7=revolution 8=extrusion 9=offset. */
   surfaceType(face: FaceId): number {
     const out = this.malloc(4, 'surfaceType')
     try {
@@ -1033,6 +1033,7 @@ export class SmlibKernel {
 
   // --- curve queries (accept edges too; the edge's curve is used) ------------------------
 
+  /** Edge/curve kind: 0=line 1=circle 2=ellipse 3=bspline 4=hyperbola 5=parabola 6=other 7=offset. */
   curveType(id: EdgeId | CurveId): number {
     const out = this.malloc(4, 'curveType')
     try {

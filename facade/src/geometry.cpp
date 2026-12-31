@@ -53,9 +53,15 @@
 #include "SmEllipse.h"
 #include "SmExtent2d.h"
 #include "SmFace.h"
+#include "SmHyperbola.h"
 #include "SmLine.h"
+#include "SmOffsetCurve.h"
+#include "SmOffsetSurface.h"
+#include "SmParabola.h"
 #include "SmPlane.h"
 #include "SmSphere.h"
+#include "SmSurfOfExtrusion.h"
+#include "SmSurfOfRevolution.h"
 #include "SmSurface.h"
 #include "SmTArray.h"
 #include "SmTorus.h"
@@ -1293,7 +1299,11 @@ int32_t smw_stitch_solid(uint32_t solidId, uint32_t* outSolidFlag,
 // over the edge's trimmed interval, curve slots over the curve's natural
 // interval (resolveEdgeOrCurve).
 
-// Curve kind: 0=line 1=circle 2=ellipse 3=bspline 6=other (L1 curveType).
+// Curve kind: 0=line 1=circle 2=ellipse 3=bspline 4=hyperbola 5=parabola
+// 6=other 7=offset. Codes 0-3 and 6 keep their original meaning; 4/5/7 are
+// appended for SMLib's analytic conic and offset curve classes.
+// Inheritance order: SmCircle -> SmEllipse -> SmBSplineCurve, and
+// SmHyperbola / SmParabola -> SmBSplineCurve, so subclasses come first.
 int32_t smw_curve_type(uint32_t edgeOrCurveId, uint32_t* outType) {
   SMW_BEGIN
   if (outType == nullptr) return fail(Status::ErrNullOut, "outType is null");
@@ -1304,6 +1314,9 @@ int32_t smw_curve_type(uint32_t edgeOrCurveId, uint32_t* outType) {
   if (dynamic_cast<SmLine*>(c) != nullptr) code = 0;
   else if (dynamic_cast<SmCircle*>(c) != nullptr) code = 1;
   else if (dynamic_cast<SmEllipse*>(c) != nullptr) code = 2;
+  else if (dynamic_cast<SmHyperbola*>(c) != nullptr) code = 4;
+  else if (dynamic_cast<SmParabola*>(c) != nullptr) code = 5;
+  else if (dynamic_cast<SmOffsetCurve*>(c) != nullptr) code = 7;
   else if (dynamic_cast<SmBSplineCurve*>(c) != nullptr) code = 3;
   *outType = code;
   SMW_END
@@ -1511,8 +1524,12 @@ int32_t smw_face_centroid(uint32_t faceId, double acc, double* out4) {
 }
 
 // Surface kind of the face's surface: 0=plane 1=cylinder 2=cone 3=sphere
-// 4=torus 5=bspline 6=other. Order matters: SmCylinder derives from SmCone
-// and SmPlane from SmBSplineSurface, so the specific tests come first.
+// 4=torus 5=bspline 6=other 7=revolution 8=extrusion 9=offset. Codes 0-6 keep
+// their original meaning; 7-9 are appended for SMLib's analytic surface classes.
+// Order matters: SmCylinder derives from SmCone and SmPlane derives from
+// SmBSplineSurface, so specific tests come before base classes. SMLib models
+// cylinders as SmCone with semi-angle 0 (IsCylinder() is true), which must map
+// to 1 (cylinder) before the general SmCone branch returns 2.
 int32_t smw_surface_type(uint32_t faceId, uint32_t* outType) {
   SMW_BEGIN
   if (outType == nullptr) return fail(Status::ErrNullOut, "outType is null");
@@ -1529,9 +1546,14 @@ int32_t smw_surface_type(uint32_t faceId, uint32_t* outType) {
   uint32_t code = 6;
   if (dynamic_cast<SmPlane*>(s) != nullptr) code = 0;
   else if (dynamic_cast<SmCylinder*>(s) != nullptr) code = 1;
-  else if (dynamic_cast<SmCone*>(s) != nullptr) code = 2;
+  else if (dynamic_cast<SmCone*>(s) != nullptr) {
+    code = static_cast<SmCone*>(s)->IsCylinder() ? 1u : 2u;
+  }
   else if (dynamic_cast<SmSphere*>(s) != nullptr) code = 3;
   else if (dynamic_cast<SmTorus*>(s) != nullptr) code = 4;
+  else if (dynamic_cast<SmSurfOfRevolution*>(s) != nullptr) code = 7;
+  else if (dynamic_cast<SmSurfOfExtrusion*>(s) != nullptr) code = 8;
+  else if (dynamic_cast<SmOffsetSurface*>(s) != nullptr) code = 9;
   else if (dynamic_cast<SmBSplineSurface*>(s) != nullptr) code = 5;
   *outType = code;
   SMW_END

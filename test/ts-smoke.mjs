@@ -301,9 +301,40 @@ check('canonical degree-1 curve length 30', near(k.curveLength(canon), 30, 1e-6)
   check('surfaceNormal is unit length', near(Math.hypot(...sn), 1, 1e-9), `[${sn}]`)
 
   const cylFaces = k.faces(cyl)
-  check('cylinder has a cone-family surface (type 2)',
-    cylFaces.some((f) => k.surfaceType(f) === 2),
+  check('cylinder side faces have cylinder surface (type 1)',
+    cylFaces.filter((f) => k.surfaceType(f) === 1).length === 1,
     cylFaces.map((f) => k.surfaceType(f)).join(','))
+  check('cylinder caps have plane surface (type 0)',
+    cylFaces.filter((f) => k.surfaceType(f) === 0).length === 2,
+    cylFaces.map((f) => k.surfaceType(f)).join(','))
+
+  // SMLib models cylinder lateral surfaces as SmCone with semi-angle 0; the
+  // facade must route IsCylinder() to 1 before the general SmCone branch (2).
+  const coneFaces = k.faces(cone)
+  check('cone side face stays cone (type 2), not cylinder (type 1)',
+    coneFaces.filter((f) => k.surfaceType(f) === 2).length === 1 &&
+    coneFaces.filter((f) => k.surfaceType(f) === 1).length === 0,
+    coneFaces.map((f) => k.surfaceType(f)).join(','))
+
+  const torusFaces = k.faces(torus)
+  check('torus face surfaceType is torus (type 4)',
+    torusFaces.length === 1 && k.surfaceType(torusFaces[0]) === 4,
+    torusFaces.map((f) => k.surfaceType(f)).join(','))
+
+  const cylEdgeTypes = k.edges(cyl).map((e) => k.curveType(e))
+  check('cylinder circular edges are SmCircle (type 1), seam edge is line (type 0)',
+    cylEdgeTypes.filter((t) => t === 1).length === 2 &&
+    cylEdgeTypes.filter((t) => t === 0).length === 1,
+    cylEdgeTypes.join(','))
+  check('GOTCHA: standalone smw_make_circle builds a NURBS SmBSplineCurve (code 3, not 1)',
+    k.curveType(circle) === 3, `type=${k.curveType(circle)}`)
+  check('line segment curveType is line (code 0)', k.curveType(line) === 0)
+
+  // Curve codes: 0=line 1=circle 2=ellipse 3=bspline 4=hyperbola 5=parabola 6=other 7=offset.
+  // Surface codes: 0=plane 1=cylinder 2=cone 3=sphere 4=torus 5=bspline 6=other
+  // 7=revolution 8=extrusion 9=offset. SMLib's native sectionPlane and sweep
+  // builders produce NURBS curves/surfaces (codes 3 / 5), so codes 4/5/7 and
+  // 7/8/9 only fire when an instance of those C++ classes exists in the arena.
 }
 
 // --- operations (pure) --------------------------------------------------------------------
@@ -312,6 +343,11 @@ check('canonical degree-1 curve length 30', near(k.curveLength(canon), 30, 1e-6)
   const filleted = k.filletEdges(box, edges, 1)
   const fv = k.volume(filleted)
   check('filletEdges r1 reduces volume (850..1000)', fv > 850 && fv < 1000, `V=${fv}`)
+  const filletedTypes = k.faces(filleted).map((f) => k.surfaceType(f))
+  check('fillet cylinder patches have surfaceType 1 (cylinder), no false cone (2) faces',
+    filletedTypes.filter((t) => t === 1).length > 0 &&
+    filletedTypes.filter((t) => t === 2).length === 0,
+    filletedTypes.join(','))
 
   const chamfered = k.chamferEdges(box, 1)
   const cv = k.volume(chamfered)
