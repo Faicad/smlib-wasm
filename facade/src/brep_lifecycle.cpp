@@ -44,6 +44,10 @@ void disposePtr(Kind kind, void* ptr) {
       // Tessellation / wireframe buffers (plan §5.5).
       disposeMesh(static_cast<MeshData*>(ptr));
       break;
+
+    case Kind::Projection:
+      disposeProjection(static_cast<ProjectionData*>(ptr));
+      break;
   }
 }
 

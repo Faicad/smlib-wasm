@@ -245,6 +245,7 @@ const char* kindName(Kind k) {
     case Kind::Mesh: return "Mesh";
     case Kind::Curve: return "Curve";
     case Kind::Surface: return "Surface";
+    case Kind::Projection: return "Projection";
   }
   return "?";
 }

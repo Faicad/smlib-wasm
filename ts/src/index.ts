@@ -28,6 +28,7 @@ declare const EdgeBrand: unique symbol
 declare const MeshBrand: unique symbol
 declare const CurveBrand: unique symbol
 declare const SurfaceBrand: unique symbol
+declare const ProjectionBrand: unique symbol
 
 export type SolidId = number & { readonly [SolidBrand]: never }
 export type FaceId = number & { readonly [FaceBrand]: never }
@@ -35,6 +36,7 @@ export type EdgeId = number & { readonly [EdgeBrand]: never }
 export type MeshId = number & { readonly [MeshBrand]: never }
 export type CurveId = number & { readonly [CurveBrand]: never }
 export type SurfaceId = number & { readonly [SurfaceBrand]: never }
+export type ProjectionId = number & { readonly [ProjectionBrand]: never }
 
 export type Vec3 = [number, number, number]
 
@@ -60,6 +62,30 @@ export class SmlibError extends Error {
   }
 }
 
+export interface ProjectionFrameInput {
+  origin: readonly [number, number, number]
+  direction: readonly [number, number, number]
+  xAxis: readonly [number, number, number]
+}
+
+export interface ProjectProjectionOptions {
+  tol3d?: number
+  angTolRad?: number
+  displaySeams?: boolean
+  displaySmoothEdges?: boolean
+}
+
+export type ProjectedCurve =
+  | { kind: 'line'; visibility: 'visible' | 'hidden'; start: [number, number]; end: [number, number] }
+  | { kind: 'circle'; visibility: 'visible' | 'hidden'; center: [number, number]; radius: number; startAngle: number; endAngle: number }
+  | { kind: 'ellipse'; visibility: 'visible' | 'hidden'; center: [number, number]; majorRadius: number; minorRadius: number; majorAxisAngle: number; startParam: number; endParam: number }
+  | { kind: 'bspline'; visibility: 'visible' | 'hidden'; degree: number; rational: boolean; periodic: boolean; knots: number[]; multiplicities: number[]; poles: [number, number][]; weights?: number[]; first: number; last: number }
+  | { kind: 'hyperbola'; visibility: 'visible' | 'hidden'; center: [number, number]; axisAngle: number; a: number; b: number; startParam: number; endParam: number }
+  | { kind: 'parabola'; visibility: 'visible' | 'hidden'; vertex: [number, number]; axisAngle: number; focal: number; startParam: number; endParam: number }
+
+export interface ProjectedHlrResult {
+  curves: ProjectedCurve[]
+}
 export interface SmlibStats {
   liveSolids: number
   liveSubshapes: number
@@ -1253,14 +1279,117 @@ export class SmlibKernel {
     }
   }
 
+  /**
+   * 2D hidden-line projection of a solid. `frame.direction` points toward the
+   * viewer, `frame.xAxis` is screen-right and v = normalize(direction x xAxis).
+   * Result curves are pure 2D values; the returned id must be disposed.
+   */
+  projectHlr(solid: SolidId, frame: ProjectionFrameInput, opts: ProjectProjectionOptions = {}): { id: ProjectionId; result: ProjectedHlrResult } {
+    const origin = this.malloc(24, 'projectHlr')
+    const dir = this.malloc(24, 'projectHlr')
+    const xAxis = this.malloc(24, 'projectHlr')
+    const out = this.malloc(4, 'projectHlr')
+    try {
+      this.f64At(origin, 3).set(frame.origin)
+      this.f64At(dir, 3).set(frame.direction)
+      this.f64At(xAxis, 3).set(frame.xAxis)
+      const tol3d = opts.tol3d ?? 1e-3
+      const angTolRad = opts.angTolRad ?? 0.1
+      const flags = (opts.displaySeams === false ? 0 : 1) | (opts.displaySmoothEdges === false ? 0 : 2)
+      this.ok(this.x.smw_project_hlr(solid, origin, dir, xAxis, tol3d, angTolRad, flags, out), 'smw_project_hlr')
+      const id = this.u32At(out, 1)[0] as ProjectionId
+      try {
+        return { id, result: { curves: this.readProjection(id) } }
+      } catch (e) {
+        this.tryRelease(id)
+        throw e
+      }
+    } finally {
+      this.free(origin); this.free(dir); this.free(xAxis); this.free(out)
+    }
+  }
+
+  private readProjection(id: ProjectionId): ProjectedCurve[] {
+    const counts = this.malloc(8, 'readProjection')
+    const outKind = this.malloc(4, 'readProjection')
+    const f64 = this.malloc(64, 'readProjection')
+    const u32 = this.malloc(20, 'readProjection')
+    const f64b = this.malloc(16, 'readProjection')
+    try {
+      this.ok(this.x.smw_proj_count(id, counts, counts + 4), 'smw_proj_count')
+      const nVis = this.u32At(counts, 2)[0]
+      const nHid = this.u32At(counts, 2)[1]
+      const curves: ProjectedCurve[] = []
+      for (const [hiddenFlag, n, visibility] of [[0, nVis, 'visible'], [1, nHid, 'hidden']] as const) {
+        for (let i = 0; i < n; i++) {
+          this.ok(this.x.smw_proj_curve_type(id, hiddenFlag, i, outKind), 'smw_proj_curve_type')
+          const k = this.u32At(outKind, 1)[0]
+          if (k === 0) {
+            this.ok(this.x.smw_proj_line(id, hiddenFlag, i, f64), 'smw_proj_line')
+            const d = this.f64At(f64, 4)
+            curves.push({ kind: 'line', visibility, start: [d[0], d[1]], end: [d[2], d[3]] })
+          } else if (k === 1) {
+            this.ok(this.x.smw_proj_circle(id, hiddenFlag, i, f64), 'smw_proj_circle')
+            const d = this.f64At(f64, 5)
+            curves.push({ kind: 'circle', visibility, center: [d[0], d[1]], radius: d[2], startAngle: d[3], endAngle: d[4] })
+          } else if (k === 2) {
+            this.ok(this.x.smw_proj_ellipse(id, hiddenFlag, i, f64), 'smw_proj_ellipse')
+            const d = this.f64At(f64, 7)
+            curves.push({ kind: 'ellipse', visibility, center: [d[0], d[1]], majorRadius: d[2], minorRadius: d[3], majorAxisAngle: d[4], startParam: d[5], endParam: d[6] })
+          } else if (k === 4 || k === 3) {
+            this.ok(this.x.smw_proj_bspline_info(id, hiddenFlag, i, u32, f64b), 'smw_proj_bspline_info')
+            const info = this.u32At(u32, 5)
+            const ff = this.f64At(f64b, 2)
+            const degree = info[0], rational = info[1] !== 0, periodic = info[2] !== 0, nPoles = info[3], nKnots = info[4]
+            const polesPtr = this.malloc(Math.max(8, nPoles * 16), 'readProjection')
+            const knotsPtr = this.malloc(Math.max(8, nKnots * 8), 'readProjection')
+            const multsPtr = this.malloc(Math.max(4, nKnots * 4), 'readProjection')
+            const weightsPtr = this.malloc(Math.max(8, nPoles * 8), 'readProjection')
+            try {
+              this.ok(this.x.smw_proj_bspline_poles(id, hiddenFlag, i, polesPtr), 'smw_proj_bspline_poles')
+              this.ok(this.x.smw_proj_bspline_knots(id, hiddenFlag, i, knotsPtr, multsPtr), 'smw_proj_bspline_knots')
+              const pf = this.f64At(polesPtr, nPoles * 2)
+              const poles: [number, number][] = []
+              for (let j = 0; j < nPoles; j++) poles.push([pf[2 * j], pf[2 * j + 1]])
+              const knots = Array.from(this.f64At(knotsPtr, nKnots))
+              const multiplicities = Array.from(this.u32At(multsPtr, nKnots))
+              const c: Extract<ProjectedCurve, { kind: 'bspline' }> = {
+                kind: 'bspline', visibility, degree, rational, periodic, knots, multiplicities, poles,
+                first: ff[0], last: ff[1],
+              }
+              if (rational) {
+                this.ok(this.x.smw_proj_bspline_weights(id, hiddenFlag, i, weightsPtr), 'smw_proj_bspline_weights')
+                c.weights = Array.from(this.f64At(weightsPtr, nPoles))
+              }
+              curves.push(c)
+            } finally {
+              this.free(polesPtr); this.free(knotsPtr); this.free(multsPtr); this.free(weightsPtr)
+            }
+          } else if (k === 5 || k === 6) {
+            this.ok(this.x.smw_proj_conic(id, hiddenFlag, i, f64), 'smw_proj_conic')
+            const d = this.f64At(f64, 7)
+            if (k === 5) {
+              curves.push({ kind: 'hyperbola', visibility, center: [d[0], d[1]], a: d[2], b: d[3], axisAngle: d[4], startParam: d[5], endParam: d[6] })
+            } else {
+              curves.push({ kind: 'parabola', visibility, vertex: [d[0], d[1]], focal: d[2], axisAngle: d[3], startParam: d[4], endParam: d[5] })
+            }
+          }
+        }
+      }
+      return curves
+    } finally {
+      this.free(counts); this.free(outKind); this.free(f64); this.free(u32); this.free(f64b)
+    }
+  }
+
   // --- lifetime ---------------------------------------------------------------------------
 
-  release(id: SolidId | FaceId | EdgeId | MeshId | CurveId | SurfaceId): void {
+  release(id: SolidId | FaceId | EdgeId | MeshId | CurveId | SurfaceId | ProjectionId): void {
     this.ok(this.x.smw_release(id), 'smw_release')
   }
 
   /** Release without throwing, for scope cleanup and finalizers. */
-  tryRelease(id: SolidId | FaceId | EdgeId | MeshId | CurveId | SurfaceId): boolean {
+  tryRelease(id: SolidId | FaceId | EdgeId | MeshId | CurveId | SurfaceId | ProjectionId): boolean {
     return this.x.smw_release(id) === SmwStatus.Ok
   }
 

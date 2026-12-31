@@ -1,4 +1,4 @@
-﻿// The raw C-ABI surface. Nothing here should be used by application code;
+// The raw C-ABI surface. Nothing here should be used by application code;
 // ts/src/index.ts wraps it in branded handles and scopes.
 //
 // Every constant here mirrors facade/include/smlib_kernel.h. test/abi-parity.mjs
@@ -34,6 +34,7 @@ export const SmwKind = {
   Mesh: 4,
   Curve: 5,
   Surface: 6,
+  Projection: 8,
 } as const
 
 export type SmwKindValue = (typeof SmwKind)[keyof typeof SmwKind]
@@ -183,6 +184,17 @@ export interface SmwRawExports {
   smw_brep_is_manifold(solidId: number, outFlag: number): number
   smw_curve_type(edgeOrCurveId: number, outType: number): number
   smw_curve_length(edgeOrCurveId: number, outLength: number): number
+  smw_project_hlr(solidId: number, origin3: number, viewDir3: number, xAxis3: number, tol3d: number, angTolRad: number, flags: number, outId: number): number
+  smw_proj_count(resultId: number, outVisible: number, outHidden: number): number
+  smw_proj_curve_type(resultId: number, hiddenFlag: number, index: number, outKind: number): number
+  smw_proj_line(resultId: number, hiddenFlag: number, index: number, out4: number): number
+  smw_proj_circle(resultId: number, hiddenFlag: number, index: number, out5: number): number
+  smw_proj_ellipse(resultId: number, hiddenFlag: number, index: number, out7: number): number
+  smw_proj_conic(resultId: number, hiddenFlag: number, index: number, out7: number): number
+  smw_proj_bspline_info(resultId: number, hiddenFlag: number, index: number, outU32: number, outF64: number): number
+  smw_proj_bspline_poles(resultId: number, hiddenFlag: number, index: number, out2n: number): number
+  smw_proj_bspline_weights(resultId: number, hiddenFlag: number, index: number, outN: number): number
+  smw_proj_bspline_knots(resultId: number, hiddenFlag: number, index: number, outKnots: number, outMults: number): number
   smw_curve_is_closed(edgeOrCurveId: number, outFlag: number): number
   smw_curve_point_at_param(edgeOrCurveId: number, t: number, out3: number): number
   /** Parametric derivative dP/dt, NOT normalized. */

@@ -87,5 +87,16 @@
   "_smw_mass_properties",
   "_smw_brep_is_manifold",
   "_malloc",
-  "_free"
+  "_free",
+  "_smw_project_hlr",
+  "_smw_proj_count",
+  "_smw_proj_curve_type",
+  "_smw_proj_line",
+  "_smw_proj_circle",
+  "_smw_proj_ellipse",
+  "_smw_proj_conic",
+  "_smw_proj_bspline_info",
+  "_smw_proj_bspline_poles",
+  "_smw_proj_bspline_weights",
+  "_smw_proj_bspline_knots"
 ]

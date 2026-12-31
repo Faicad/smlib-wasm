@@ -40,7 +40,33 @@ enum class Kind : uint8_t {
   Mesh = 4,
   Curve = 5,     // owned (creator result) or borrowed (SmEdge::GetCurve, owner = brep id)
   Surface = 6,   // owned (SmApiCreateSurfaceFromOrderedPoints result)
+  Projection = 8, // owned 2D hidden-line projection (projection.cpp); 7 left unused
 };
+
+// Pure value 2D projection curve stored in a Projection slot. No SMLib
+// pointers survive here, so the data outlives SmHCR.
+struct ProjCurve {
+  uint32_t kind = 0;  // 0 line 1 circle 2 ellipse 3 bezier 4 bspline 5 hyperbola 6 parabola 7 offset
+  double d[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  uint32_t degree = 0;
+  uint32_t rational = 0;
+  uint32_t periodic = 0;
+  uint32_t nPoles = 0;
+  uint32_t nKnots = 0;
+  double first = 0.0;
+  double last = 0.0;
+  std::vector<double> poles2;
+  std::vector<double> weights;
+  std::vector<double> knots;
+  std::vector<uint32_t> mults;
+};
+
+struct ProjectionData {
+  std::vector<ProjCurve> visible;
+  std::vector<ProjCurve> hidden;
+};
+
+void disposeProjection(ProjectionData* d);
 
 // Plan §5.5 mesh slot payload. Two variants share one slot kind; counts[3]
 // says which. All buffers are malloc'ed and freed by disposeMesh (brep_lifecycle
